@@ -11,10 +11,10 @@ Status values are `TODO`, `IN_PROGRESS`, `BLOCKED`, `REVIEW`, `COMPLETE`; all st
 
 | ID | Priority | Description | Acceptance criterion | Status | Task | Test |
 |---|---|---|---|---|---|---|
-| FR-001 | P0 | Register native macOS input source | Input source is listed in System Settings | TODO | MAC-006 | TEST-REG |
+| FR-001 | P0 | Register native macOS input source | Input source is listed in System Settings | BLOCKED | MAC-006 | TEST-REG |
 | FR-002 | P0 | System-wide Romanized Nepali insertion | TextEdit receives Nepali Unicode directly | TODO | MAC-005 | TEST-TEXTEDIT |
 | FR-003 | P0 | Use native input-source switching | Control+Space switches when configured in macOS | TODO | MAC-006 | TEST-SWITCH |
-| FR-004 | P0 | Generate offline candidates | Five ranked candidates from local engine | TODO | MAC-004 | TEST-CAND |
+| FR-004 | P0 | Generate offline candidates | Five ranked candidates from local engine | COMPLETE | MAC-004 | TEST-CAND |
 | FR-005 | P0 | Navigate and select candidates | Arrows, Enter, Space, Escape and mouse behave correctly | TODO | MAC-008 | TEST-NAV |
 | FR-006 | P0 | Use marked-text composition | Composition is visible and commits once | TODO | MAC-007 | TEST-COMP |
 | FR-007 | P1 | Manage personal dictionary | Add, edit, delete, import, export and clear local entries | TODO | MAC-011 | TEST-DICT |
