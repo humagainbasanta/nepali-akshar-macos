@@ -1,0 +1,41 @@
+Akshar (अक्षर)
+"Your language. Your keyboard. Your privacy."
+https://github.com/Rajsitaula/akshar
+
+Copyright 2026 The Akshar Contributors
+
+This product is an independent derivative work based on FlorisBoard
+(https://github.com/florisboard/florisboard, https://florisboard.org),
+licensed under the Apache License, Version 2.0:
+
+  Copyright 2020-2026 The FlorisBoard Contributors
+
+Akshar is independently maintained and is not affiliated with, sponsored by,
+or endorsed by the FlorisBoard project or its maintainers.
+
+================================================================================
+Additional Attribution Notices
+================================================================================
+
+1. Android Open Source Project (AOSP)
+   Certain drawable resources, icon paths, and MIME-type comparison utilities
+   inherited from FlorisBoard originate from the Android Open Source Project:
+     Copyright (C) 2020-2025 The Android Open Source Project
+     Licensed under the Apache License, Version 2.0.
+
+2. Unicode Common Locale Data Repository (CLDR v48)
+   Bundled emoji metadata files under app/src/main/assets/ime/media/emoji/
+   are generated from Unicode CLDR v48:
+     Copyright © 1991-2026 Unicode, Inc. All rights reserved.
+     Distributed under the Unicode License v3 (https://www.unicode.org/license.txt).
+
+3. Google Material Icons & Pictogrammers Material Design Icons
+   UI icons used in the application are licensed under the Apache License,
+   Version 2.0.
+
+4. Third-Party Dependencies & Data Sources
+   For a complete inventory of third-party software libraries, Rust crates,
+   and linguistic data provenance (including items governed by separate
+   licenses such as MIT, Unicode-3.0, SIL OFL 1.1, CC BY / CC BY-SA, or
+   LGPL-2.1), see THIRD_PARTY_NOTICES.md, docs/LICENSING.md, and
+   docs/DATA_SOURCES.md.

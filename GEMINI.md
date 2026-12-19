@@ -1,0 +1,1 @@
+Read `AGENTS.md` first, then its listed requirements, progress, handoff, decisions, tests, and known issues. Resume the highest-priority incomplete task. Record checkpoints in `docs/progress/antigravity/`.

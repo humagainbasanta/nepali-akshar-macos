@@ -1,0 +1,12 @@
+.DS_Store
+.gradle/
+build/
+dist/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.dSYM/
+local.properties
+*.p12
+*.mobileprovision
+*.key

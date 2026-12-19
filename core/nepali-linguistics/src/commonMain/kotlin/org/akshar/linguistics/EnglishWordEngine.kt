@@ -1,0 +1,414 @@
+/*
+ * Copyright (C) 2026 The Akshar Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.akshar.linguistics
+
+/**
+ * Pure-Kotlin English word engine for the bilingual (Nepali–English) keyboard: prefix completion,
+ * bigram next-word prediction and **conservative** auto-correction.
+ *
+ * Word data comes from loaded `akshar_en_v1.tsv` rows (SCOWL-derived, see [AksharDictionaryLoader]).
+ * When no Latin rows are given, a small built-in everyday-English starter list (~400 words) is used
+ * so the engine is useful offline. Personal words, shortcuts, blocked words and rejected corrections
+ * come from an optional [UserLexiconOverlay] passed to [suggest].
+ *
+ * Words are kept in a sorted array of lower-case keys: prefix queries are binary searches and the
+ * memory footprint is a few arrays, suitable for iOS keyboard extensions.
+ *
+ * Auto-correction only fires (`isAutoCommit = true`) when *all* of these hold: auto-correct is
+ * enabled; the typed token is at least 3 letters, all lower-case (capitalized unknown tokens are
+ * treated as possible proper nouns), not a known or personal word and not the beginning of a longer
+ * known word; the best correction costs at most one cheap edit (transposition, doubled letter,
+ * neighbouring QWERTY key) or one ordinary edit for tokens of 5+ letters; it is reasonably frequent
+ * and clearly better than the runner-up; it is not blocked, not possibly offensive (unless allowed)
+ * and the user has not rejected it before.
+ */
+class EnglishWordEngine(
+    rows: List<DictionaryRow> = emptyList(),
+    bigrams: List<NepaliCoreLexicon.Bigram> = emptyList(),
+) {
+
+    private val keys: Array<String>
+    private val display: Array<String>
+    private val freqs: IntArray
+    private val flagBits: IntArray
+    private val hasLowercaseForm: BooleanArray
+    private val bigramsByPrevious: Map<String, Map<String, Int>>
+
+    /** `true` when no external Latin rows were supplied and the built-in starter list is in use. */
+    val usesBuiltInStarter: Boolean
+
+    init {
+        val latin = rows.filter { isWordToken(it.word) }
+        usesBuiltInStarter = latin.isEmpty()
+        val source = if (usesBuiltInStarter) starterRows() else latin
+
+        class Agg(var display: String, var freq: Int, var flags: Int, var lower: Boolean)
+        val agg = HashMap<String, Agg>(source.size * 2)
+        for (r in source) {
+            val key = r.word.lowercase()
+            val isLower = r.word == key
+            val a = agg[key]
+            if (a == null) {
+                agg[key] = Agg(r.word, r.frequency.coerceIn(1, 1000), r.flags, isLower)
+            } else {
+                a.freq = maxOf(a.freq, r.frequency.coerceIn(1, 1000))
+                a.flags = a.flags or r.flags
+                if (isLower && !a.lower) {
+                    a.display = r.word
+                    a.lower = true
+                }
+            }
+        }
+        keys = agg.keys.toTypedArray().also { it.sort() }
+        display = Array(keys.size) { agg.getValue(keys[it]).display }
+        freqs = IntArray(keys.size) { agg.getValue(keys[it]).freq }
+        flagBits = IntArray(keys.size) { agg.getValue(keys[it]).flags }
+        hasLowercaseForm = BooleanArray(keys.size) { agg.getValue(keys[it]).lower }
+
+        val bg = HashMap<String, MutableMap<String, Int>>()
+        for (b in STARTER_BIGRAMS + bigrams) {
+            val m = bg.getOrPut(b.previous.lowercase()) { LinkedHashMap() }
+            val next = b.next.lowercase()
+            m[next] = maxOf(m[next] ?: 0, b.weight)
+        }
+        bigramsByPrevious = bg
+    }
+
+    val size: Int get() = keys.size
+
+    private fun indexOf(lowerKey: String): Int {
+        val i = lowerBound(keys, lowerKey)
+        return if (i < keys.size && keys[i] == lowerKey) i else -1
+    }
+
+    /**
+     * `true` when [word] is a dictionary word. Lower-case input only matches words that have a
+     * lower-case form (so `jane` is not taken for the name `Jane`); capitalized input matches either.
+     */
+    fun isKnownEnglishWord(word: String): Boolean {
+        val w = word.trim()
+        if (w.isEmpty()) return false
+        val i = indexOf(w.lowercase())
+        if (i < 0) return false
+        return hasLowercaseForm[i] || w[0].isUpperCase()
+    }
+
+    fun frequencyOf(word: String): Int {
+        val i = indexOf(word.trim().lowercase())
+        return if (i < 0) 0 else freqs[i]
+    }
+
+    fun isPossiblyOffensive(word: String): Boolean {
+        val i = indexOf(word.trim().lowercase())
+        return i >= 0 && (flagBits[i] and DictionaryRow.FLAG_POSSIBLY_OFFENSIVE) != 0
+    }
+
+    /** Dictionary words starting with [prefix] (case-insensitive), most frequent first, in display form. */
+    fun wordsWithPrefix(prefix: String, limit: Int = 8, allowPossiblyOffensive: Boolean = false): List<String> =
+        prefixIndices(prefix.trim().lowercase(), limit, allowPossiblyOffensive, null).map { display[it] }
+
+    private fun prefixIndices(lowerPrefix: String, limit: Int, allowOffensive: Boolean, overlay: UserLexiconOverlay?): List<Int> {
+        if (lowerPrefix.isEmpty() || limit <= 0) return emptyList()
+        val from = lowerBound(keys, lowerPrefix)
+        val best = ArrayList<Int>(limit + 1)
+        var i = from
+        while (i < keys.size && keys[i].startsWith(lowerPrefix)) {
+            if (allowed(i, allowOffensive, overlay)) {
+                var pos = best.size
+                while (pos > 0 && freqs[best[pos - 1]] < freqs[i]) pos--
+                if (pos < limit) {
+                    best.add(pos, i)
+                    if (best.size > limit) best.removeAt(best.size - 1)
+                }
+            }
+            i++
+        }
+        return best
+    }
+
+    private fun allowed(i: Int, allowOffensive: Boolean, overlay: UserLexiconOverlay?): Boolean {
+        if (!allowOffensive && (flagBits[i] and DictionaryRow.FLAG_POSSIBLY_OFFENSIVE) != 0) return false
+        return overlay == null || !overlay.isBlocked(keys[i])
+    }
+
+    /**
+     * `true` when a longer lower-case dictionary word starts with [lowerToken] (the user may still be
+     * typing it). Proper nouns are ignored, so `teh` is still corrected despite `Tehran`.
+     */
+    private fun isProperPrefixOfKnownWord(lowerToken: String, allowOffensive: Boolean, overlay: UserLexiconOverlay?): Boolean {
+        var i = lowerBound(keys, lowerToken)
+        while (i < keys.size && keys[i].startsWith(lowerToken)) {
+            if (keys[i].length > lowerToken.length && hasLowercaseForm[i] && allowed(i, allowOffensive, overlay)) return true
+            i++
+        }
+        return false
+    }
+
+    fun bigramWeight(previous: String, next: String): Int =
+        bigramsByPrevious[previous.trim().lowercase()]?.get(next.trim().lowercase()) ?: 0
+
+    /** Words that typically follow [previousWord], strongest first. */
+    fun predictNextWords(
+        previousWord: String,
+        maxCandidates: Int = 5,
+        allowPossiblyOffensive: Boolean = false,
+        overlay: UserLexiconOverlay? = null,
+    ): List<TransliterationCandidate> {
+        if (maxCandidates <= 0) return emptyList()
+        val m = bigramsByPrevious[previousWord.trim().lowercase()] ?: return emptyList()
+        val next = m.entries.filter { (w, _) ->
+            val i = indexOf(w)
+            (i < 0 || allowed(i, allowPossiblyOffensive, overlay)) && overlay?.isBlocked(w) != true
+        }.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenByDescending { frequencyOf(it.key) })
+            .take(maxCandidates)
+        val total = next.sumOf { it.value }.toDouble()
+        return next.map { (w, weight) ->
+            val i = indexOf(w)
+            TransliterationCandidate(if (i >= 0) display[i] else w, if (total > 0) weight / total else 0.0, isAutoCommit = false)
+        }
+    }
+
+    /** A correction candidate with its weighted edit cost. */
+    internal data class Correction(val index: Int, val cost: Double)
+
+    /** Dictionary words within a small weighted edit distance of [lowerToken], cheapest first. */
+    internal fun corrections(lowerToken: String, maxCost: Double, allowOffensive: Boolean, overlay: UserLexiconOverlay?): List<Correction> {
+        val found = HashMap<Int, Double>()
+        fun consider(i: Int) {
+            if (i < 0 || keys[i] == lowerToken || found.containsKey(i)) return
+            if (!allowed(i, allowOffensive, overlay)) return
+            val d = cost(lowerToken, keys[i], maxCost)
+            if (d <= maxCost) found[i] = d
+        }
+        // 1. All single edits (catches first-letter errors cheaply via binary search).
+        val n = lowerToken.length
+        for (p in 0 until n) consider(indexOf(lowerToken.removeRange(p, p + 1)))
+        for (p in 0 until n - 1) {
+            val c = lowerToken.toCharArray()
+            val t = c[p]; c[p] = c[p + 1]; c[p + 1] = t
+            consider(indexOf(c.concatToString()))
+        }
+        for (p in 0..n) for (ch in 'a'..'z') consider(indexOf(lowerToken.substring(0, p) + ch + lowerToken.substring(p)))
+        for (p in 0 until n) for (ch in 'a'..'z') {
+            if (ch != lowerToken[p]) consider(indexOf(lowerToken.substring(0, p) + ch + lowerToken.substring(p + 1)))
+        }
+        // 2. Longer tokens: bounded scan of words sharing the first letter (two edits allowed).
+        if (n >= 5 && maxCost > 1.0) {
+            val first = lowerToken.substring(0, 1)
+            var i = lowerBound(keys, first)
+            while (i < keys.size && keys[i].startsWith(first)) {
+                val len = keys[i].length
+                if (len >= n - 2 && len <= n + 2) consider(i)
+                i++
+            }
+        }
+        return found.entries.map { Correction(it.key, it.value) }
+            .sortedWith(compareBy<Correction> { it.cost }.thenByDescending { freqs[it.index] })
+    }
+
+    /**
+     * Suggestions for the word being typed.
+     *
+     * - blank [composing]: next-word predictions after [previousWord];
+     * - otherwise: the typed word verbatim, prefix completions, personal words and spelling
+     *   corrections, plus the shortcut expansion of [overlay] (first, never auto-committed).
+     *
+     * At most one candidate has `isAutoCommit = true`, and only under the conservative rules described
+     * on [EnglishWordEngine].
+     */
+    fun suggest(
+        composing: String,
+        previousWord: String? = null,
+        maxCandidates: Int = 5,
+        allowPossiblyOffensive: Boolean = false,
+        autocorrectEnabled: Boolean = true,
+        overlay: UserLexiconOverlay? = null,
+    ): List<TransliterationCandidate> {
+        if (maxCandidates <= 0) return emptyList()
+        val token = composing.trim()
+        val previous = previousWord?.trim()?.takeIf { it.isNotEmpty() }
+        if (token.isEmpty()) {
+            return if (previous != null) predictNextWords(previous, maxCandidates, allowPossiblyOffensive, overlay) else emptyList()
+        }
+        val expansion = overlay?.expansionFor(token)
+        val head = ArrayList<TransliterationCandidate>()
+        if (expansion != null) head.add(TransliterationCandidate(expansion, 1.0, isAutoCommit = false))
+        if (!isWordToken(token)) {
+            head.add(TransliterationCandidate(token, 1.0, isAutoCommit = false, isVerbatim = true))
+            return head.take(maxCandidates)
+        }
+
+        val lower = token.lowercase()
+        val isPersonal = overlay?.isPersonalWord(token) == true
+        val known = isKnownEnglishWord(token) || isPersonal
+        val scores = LinkedHashMap<String, Double>()
+        fun offer(word: String, score: Double) {
+            if (word.lowercase() == lower) return
+            if (overlay != null && overlay.isBlocked(word)) return
+            val old = scores[word]
+            if (old == null || score > old) scores[word] = score
+        }
+        fun bigramBoost(word: String): Double {
+            if (previous == null) return 0.0
+            val w = bigramWeight(previous, word)
+            return if (w > 0) 1.0 + w / 100.0 else 0.0
+        }
+
+        for (i in prefixIndices(lower, PREFIX_POOL, allowPossiblyOffensive, overlay)) {
+            val w = applyCase(token, display[i])
+            offer(w, 1.0 + 1.5 * frequencyNorm(freqs[i]) + bigramBoost(keys[i]))
+        }
+        overlay?.personalWordsWithPrefix(token, limit = PREFIX_POOL)?.forEach { p ->
+            if (!DevanagariUnicodeComposer.containsDevanagari(p.word)) {
+                offer(applyCase(token, p.word), 1.8 + 1.5 * frequencyNorm(p.frequency) + bigramBoost(p.word))
+            }
+        }
+
+        var autoCorrection: String? = null
+        if (!known && lower.length >= 2) {
+            val maxCost = if (lower.length >= 5) 2.0 else 1.0
+            val corr = corrections(lower, maxCost, allowPossiblyOffensive, overlay)
+            var bestScore = Double.NEGATIVE_INFINITY
+            var secondScore = Double.NEGATIVE_INFINITY
+            var best: Correction? = null
+            for (c in corr.take(CORRECTION_POOL)) {
+                val w = applyCase(token, display[c.index])
+                var s = 2.6 - 1.6 * c.cost + 1.2 * frequencyNorm(freqs[c.index]) + bigramBoost(keys[c.index])
+                if (overlay != null && overlay.isCorrectionSuppressed(token, w)) s -= 0.8
+                offer(w, s)
+                if (s > bestScore) {
+                    secondScore = bestScore
+                    bestScore = s
+                    best = c
+                } else if (s > secondScore) {
+                    secondScore = s
+                }
+            }
+            if (best != null && autocorrectEnabled) {
+                val target = applyCase(token, display[best.index])
+                val costOk = best.cost <= CHEAP_EDIT_COST || (lower.length >= 5 && best.cost <= 1.0)
+                val eligible = lower.length >= MIN_AUTOCORRECT_LENGTH &&
+                    token == lower &&
+                    costOk &&
+                    freqs[best.index] >= MIN_AUTOCORRECT_FREQUENCY &&
+                    bestScore - secondScore >= MIN_AUTOCORRECT_MARGIN &&
+                    !isProperPrefixOfKnownWord(lower, allowPossiblyOffensive, overlay) &&
+                    overlay?.isCorrectionSuppressed(token, target) != true
+                if (eligible) autoCorrection = target
+            }
+        }
+
+        val verbatimScore = when {
+            known -> 5.0 + frequencyNorm(frequencyOf(token))
+            autoCorrection != null -> 1.0
+            else -> 3.0
+        }
+        val ranked = scores.entries.sortedWith(compareByDescending<Map.Entry<String, Double>> { it.value }.thenBy { it.key })
+            .map { it.key to it.value }
+
+        val ordered = ArrayList<Triple<String, Double, Int>>() // text, score, kind (0 normal, 1 verbatim, 2 auto)
+        if (autoCorrection != null) {
+            ordered.add(Triple(autoCorrection, (ranked.firstOrNull()?.second ?: 3.0) + 1.0, 2))
+            ordered.add(Triple(token, verbatimScore, 1))
+            for ((w, s) in ranked) if (w != autoCorrection) ordered.add(Triple(w, s, 0))
+        } else {
+            ordered.add(Triple(token, verbatimScore, 1))
+            for ((w, s) in ranked) ordered.add(Triple(w, s, 0))
+        }
+        val slots = (maxCandidates - head.size).coerceAtLeast(if (head.isEmpty()) 1 else 0)
+        val body = ordered.take(slots)
+        val conf = softmax(body.map { it.second })
+        for ((i, t) in body.withIndex()) {
+            head.add(TransliterationCandidate(t.first, conf[i], isAutoCommit = t.third == 2, isVerbatim = t.third == 1))
+        }
+        return head.take(maxCandidates)
+    }
+
+    companion object {
+        const val MIN_AUTOCORRECT_LENGTH: Int = 3
+        const val MIN_AUTOCORRECT_FREQUENCY: Int = 50
+        internal const val MIN_AUTOCORRECT_MARGIN: Double = 0.3
+        internal const val CHEAP_EDIT_COST: Double = 0.75
+        private const val PREFIX_POOL = 12
+        private const val CORRECTION_POOL = 8
+
+        /** `true` for tokens made of Latin letters with optional inner apostrophes/hyphens. */
+        fun isWordToken(token: String): Boolean {
+            if (token.isEmpty() || !(token[0].isAsciiLetter())) return false
+            return token.all { it.isAsciiLetter() || it == '\'' || it == '-' }
+        }
+
+        private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
+
+        /** Applies the case pattern of [typed] (ALL CAPS / Capitalized) to [word]. */
+        internal fun applyCase(typed: String, word: String): String = when {
+            typed.length > 1 && typed.all { !it.isLetter() || it.isUpperCase() } -> word.uppercase()
+            typed[0].isUpperCase() -> word.replaceFirstChar { it.uppercaseChar() }
+            else -> word
+        }
+
+        // QWERTY rows used for neighbouring-key substitution costs.
+        private val QWERTY_ROWS = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
+
+        /** 0.6 for horizontally neighbouring QWERTY keys, 0.8 for vertical neighbours, else 1.0. */
+        private fun qwertySubstitutionCost(a: Char, b: Char): Double {
+            for ((r, row) in QWERTY_ROWS.withIndex()) {
+                val i = row.indexOf(a)
+                if (i < 0) continue
+                if (row.getOrNull(i - 1) == b || row.getOrNull(i + 1) == b) return 0.6
+                val below = QWERTY_ROWS.getOrNull(r + 1)
+                if (below != null && (below.getOrNull(i) == b || below.getOrNull(i - 1) == b)) return 0.8
+                val above = QWERTY_ROWS.getOrNull(r - 1)
+                if (above != null && (above.getOrNull(i) == b || above.getOrNull(i + 1) == b)) return 0.8
+            }
+            return 1.0
+        }
+
+        /** Weighted edit cost between lower-case [typed] and dictionary key [word]. */
+        internal fun cost(typed: String, word: String, maxCost: Double): Double = WeightedEditDistance.distance(
+            typed, word, maxCost,
+            substitution = { x, y -> qwertySubstitutionCost(x, y) },
+            insertion = { c, prev -> if (c == prev) 0.6 else 1.0 },
+            deletion = { c, prev -> if (c == prev) 0.6 else 1.0 },
+            transposition = 0.5,
+        )
+
+        /** Parses an `akshar_en_v1.tsv` file into an engine. */
+        fun fromTsv(content: String, bigramsTsv: String = ""): EnglishWordEngine =
+            EnglishWordEngine(AksharDictionaryLoader.parseTsv(content), AksharDictionaryLoader.parseBigramsTsv(bigramsTsv))
+
+        private val BUILT_IN: EnglishWordEngine by lazy { EnglishWordEngine() }
+
+        /** Shared engine backed by the built-in starter list (thread-safe, built once). */
+        fun builtIn(): EnglishWordEngine = BUILT_IN
+
+        private fun starterRows(): List<DictionaryRow> {
+            val rows = ArrayList<DictionaryRow>(450)
+            for ((freq, block) in EnglishStarterWords.TIERS) {
+                for (w in block.split(' ', '\n')) if (w.isNotBlank()) rows.add(DictionaryRow(w.trim(), freq))
+            }
+            return rows
+        }
+
+        private val STARTER_BIGRAMS: List<NepaliCoreLexicon.Bigram> by lazy {
+            EnglishStarterWords.BIGRAMS.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.map {
+                val p = it.split(' ')
+                NepaliCoreLexicon.Bigram(p[0], p[1], p.getOrNull(2)?.toIntOrNull() ?: 50)
+            }.toList()
+        }
+    }
+}
